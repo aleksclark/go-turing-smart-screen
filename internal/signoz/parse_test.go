@@ -44,7 +44,8 @@ func TestParseLastPoint_StatusError(t *testing.T) {
 }
 
 func TestParseLastPoint_ValidAndInvalidValues(t *testing.T) {
-	now := fixtureNow()
+	// Both fixture points must be in the past; future skew has separate tests.
+	now := fixtureNow().Add(time.Minute)
 	ts := fixtureTS
 	tests := []struct {
 		name    string

@@ -22,6 +22,9 @@ const (
 	DefaultHTTPTimeout = 8 * time.Second
 	// DefaultFetchTimeout bounds a full Fetch* call including parallel queries.
 	DefaultFetchTimeout = 8 * time.Second
+	// DefaultClockSkew tolerates response timestamp rounding and small host skew,
+	// without treating genuinely future-dated telemetry as healthy.
+	DefaultClockSkew = 5 * time.Second
 
 	maxErrorLog  = 120
 	maxBodyBytes = 1 << 20
@@ -293,10 +296,10 @@ func (c *Client) FetchMooseFS(ctx context.Context) (*MooseFSStats, error) {
 		live.Message = bound(fetchErr.Error(), maxErrorLog)
 	case !c.pointFresh(totalRes.p, now) || !c.pointFresh(availRes.p, now):
 		live.State = StateMissing
-		live.Message = "incomplete mooseFS points"
-	case totalRes.p.Value <= 0:
+		live.Message = fmt.Sprintf("mooseFS sample ages total=%.1fs avail=%.1fs", now.Sub(totalRes.p.Timestamp).Seconds(), now.Sub(availRes.p.Timestamp).Seconds())
+	case totalRes.p.Value <= 0 || availRes.p.Value < 0 || availRes.p.Value > totalRes.p.Value:
 		live.State = StateMissing
-		live.Message = "invalid mooseFS total"
+		live.Message = "invalid mooseFS space values"
 	default:
 		ts := totalRes.p.Timestamp
 		if availRes.p.Timestamp.Before(ts) {
@@ -320,7 +323,7 @@ func (c *Client) pointFresh(p Point, now time.Time) bool {
 		return false
 	}
 	age := now.Sub(p.Timestamp)
-	return age >= 0 && age <= c.freshWindow
+	return age >= -DefaultClockSkew && age <= c.freshWindow
 }
 
 func classifyFetchErr(err error) DataState {
@@ -403,7 +406,7 @@ func (c *Client) FetchNodeStats(ctx context.Context) (*NodeStats, error) {
 		} else {
 			liveMem[host] = HostValue{Host: host, State: StateMissing, FetchedAt: now}
 		}
-		if p, ok := cpuLoad[host]; ok && c.pointFresh(p, now) {
+		if p, ok := cpuLoad[host]; ok && p.Value >= 0 && c.pointFresh(p, now) {
 			liveCPU[host] = HostValue{
 				Host:      host,
 				Value:     p.Value,
@@ -527,7 +530,7 @@ func computeMemoryPct(used, free, cached, buffered map[string]Point, host string
 			return HostValue{Host: host, State: StateMissing}, false
 		}
 		age := now.Sub(p.Timestamp)
-		if age < 0 || age > fresh {
+		if age < -DefaultClockSkew || age > fresh {
 			return HostValue{Host: host, State: StateMissing}, false
 		}
 		if p.Value < 0 {

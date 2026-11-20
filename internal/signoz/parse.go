@@ -97,7 +97,7 @@ func parseMetricValue(v metricValue, now time.Time) (Point, error) {
 	if err != nil {
 		return Point{}, err
 	}
-	if ts.After(now.Add(2 * time.Minute)) {
+	if ts.After(now.Add(DefaultClockSkew)) {
 		return Point{}, errInvalidTimestamp
 	}
 	return Point{Value: n, Timestamp: ts}, nil
