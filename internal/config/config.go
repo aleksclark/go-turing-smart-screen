@@ -15,8 +15,9 @@ const (
 
 // Config holds all persistent configuration.
 type Config struct {
-	SignozURL    string `json:"signoz_url"`
-	SignozAPIKey string `json:"signoz_api_key"`
+	SignozURL    string   `json:"signoz_url"`
+	SignozAPIKey string   `json:"signoz_api_key"`
+	FleetHosts   []string `json:"fleet_hosts,omitempty"`
 }
 
 // Load reads the config file, returning defaults if it doesn't exist.
