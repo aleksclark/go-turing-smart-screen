@@ -96,7 +96,32 @@ type MemInfo struct {
 	SwapTotal   uint64
 	SwapUsed    uint64
 	SwapPercent float64
-	ZswapUsed   uint64 // Zswap compressed pool size (like htop shows)
+	ZswapUsed   uint64 // Zswap compressed pool size (shown separately from swap allocation)
+	Pressure    MemoryPressure
+}
+
+// MemoryPressure contains Linux PSI memory pressure averages. PSI is
+// unavailable on systems that do not expose /proc/pressure/memory.
+type MemoryPressure struct {
+	Available  bool
+	SomeAvg10  float64
+	SomeAvg60  float64
+	SomeAvg300 float64
+	FullAvg10  float64
+	FullAvg60  float64
+	FullAvg300 float64
+}
+
+// Sustained reports whether memory pressure has persisted over the one-minute
+// PSI window. A non-zero "full" stall is more severe than "some" pressure.
+func (p MemoryPressure) Sustained() bool {
+	return p.Available && (p.SomeAvg60 > 0 || p.FullAvg60 > 0)
+}
+
+// Severe reports whether all tasks have been stalled by memory pressure over
+// the one-minute PSI window.
+func (p MemoryPressure) Severe() bool {
+	return p.Available && p.FullAvg60 > 0
 }
 
 // GetMemInfo returns current memory information.
@@ -106,11 +131,12 @@ func GetMemInfo() (*MemInfo, error) {
 		return nil, err
 	}
 
+	used, usedPercent := memoryUsage(vm.Total, vm.Available)
 	info := &MemInfo{
 		Total:       vm.Total,
-		Used:        vm.Used,
+		Used:        used,
 		Available:   vm.Available,
-		UsedPercent: vm.UsedPercent,
+		UsedPercent: usedPercent,
 	}
 
 	swap, err := mem.SwapMemory()
@@ -122,10 +148,82 @@ func GetMemInfo() (*MemInfo, error) {
 		}
 	}
 
-	// Read zswap usage (like htop 3.3+ shows)
+	// Read zswap usage separately; it is compressed pool occupancy, not swap
+	// allocation and must not be used for the swap bar or swap percentage.
 	info.ZswapUsed = readZswapUsed()
+	info.Pressure = readMemoryPressure()
 
 	return info, nil
+}
+
+func memoryUsage(total, available uint64) (uint64, float64) {
+	if available > total {
+		available = total
+	}
+	used := total - available
+	if total == 0 {
+		return used, 0
+	}
+	return used, float64(used) / float64(total) * 100
+}
+
+func readMemoryPressure() MemoryPressure {
+	data, err := os.ReadFile("/proc/pressure/memory")
+	if err != nil {
+		return MemoryPressure{}
+	}
+	pressure, err := parseMemoryPressure(string(data))
+	if err != nil {
+		return MemoryPressure{}
+	}
+	return pressure
+}
+
+func parseMemoryPressure(data string) (MemoryPressure, error) {
+	var pressure MemoryPressure
+	seen := 0
+	for _, line := range strings.Split(data, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || (fields[0] != "some" && fields[0] != "full") {
+			continue
+		}
+		values := map[string]float64{}
+		for _, field := range fields[1:] {
+			parts := strings.SplitN(field, "=", 2)
+			if len(parts) != 2 || parts[0] == "total" {
+				continue
+			}
+			value, err := strconv.ParseFloat(parts[1], 64)
+			if err != nil {
+				return MemoryPressure{}, fmt.Errorf("invalid PSI value %q: %w", field, err)
+			}
+			values[parts[0]] = value
+		}
+		if _, ok := values["avg10"]; !ok {
+			return MemoryPressure{}, fmt.Errorf("missing avg10 in PSI line")
+		}
+		if _, ok := values["avg60"]; !ok {
+			return MemoryPressure{}, fmt.Errorf("missing avg60 in PSI line")
+		}
+		if _, ok := values["avg300"]; !ok {
+			return MemoryPressure{}, fmt.Errorf("missing avg300 in PSI line")
+		}
+		if fields[0] == "some" {
+			pressure.SomeAvg10 = values["avg10"]
+			pressure.SomeAvg60 = values["avg60"]
+			pressure.SomeAvg300 = values["avg300"]
+		} else {
+			pressure.FullAvg10 = values["avg10"]
+			pressure.FullAvg60 = values["avg60"]
+			pressure.FullAvg300 = values["avg300"]
+		}
+		seen++
+	}
+	if seen == 0 {
+		return MemoryPressure{}, fmt.Errorf("no PSI memory data")
+	}
+	pressure.Available = true
+	return pressure, nil
 }
 
 // readZswapUsed reads the zswap compressed pool size from /proc/meminfo
