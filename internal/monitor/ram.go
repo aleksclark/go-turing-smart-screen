@@ -16,6 +16,17 @@ type RAMMonitor struct {
 	processListY int
 	rowHeight    int
 	numRows      int
+
+	processResults chan processResult
+	processPending bool
+	processStarted time.Time
+	processes      []sysinfo.ProcessMemInfo
+	processStale   bool
+}
+
+type processResult struct {
+	processes []sysinfo.ProcessMemInfo
+	err       error
 }
 
 // NewRAMMonitor creates a new RAM monitor.
@@ -34,8 +45,9 @@ func NewRAMMonitor(screen lcd.Screen, brightness int, interval time.Duration, lo
 	})
 
 	return &RAMMonitor{
-		Base:    base,
-		numRows: 5,
+		Base:           base,
+		numRows:        5,
+		processResults: make(chan processResult, 1),
 	}
 }
 
@@ -90,6 +102,24 @@ func (m *RAMMonitor) setupLayout() {
 	}
 }
 
+func availablePercent(info *sysinfo.MemInfo) float64 {
+	if info == nil || info.Total == 0 {
+		return 0
+	}
+	return float64(info.Available) / float64(info.Total) * 100
+}
+
+func memoryBarColor(availablePct float64, colors Colors) color.Color {
+	switch {
+	case availablePct < 5:
+		return colors.BarHigh
+	case availablePct < 15:
+		return colors.BarMed
+	default:
+		return colors.BarLow
+	}
+}
+
 func (m *RAMMonitor) drawStatic() {
 	dc := m.NewContext(Region{0, 0, m.Width(), m.Height()})
 	r := NewRenderer(dc, m.Colors(), m.fonts)
@@ -99,16 +129,46 @@ func (m *RAMMonitor) drawStatic() {
 	r.DrawLine(0, float64(m.processListY-5), float64(m.Width()))
 }
 
+func (m *RAMMonitor) sampleProcesses() {
+	select {
+	case result := <-m.processResults:
+		m.processPending = false
+		if result.err != nil {
+			m.processStale = true
+		} else {
+			m.processes = result.processes
+			m.processStale = false
+		}
+	default:
+	}
+
+	if !m.processPending {
+		m.processPending = true
+		m.processStarted = time.Now()
+		go func() {
+			processes, err := sysinfo.GetTopProcesses(m.numRows)
+			m.processResults <- processResult{processes: processes, err: err}
+		}()
+	}
+
+	// A stuck /proc reader must not stop memory telemetry. Keep showing the
+	// last successful process sample, but mark it stale after two intervals.
+	staleAfter := 2 * m.Interval()
+	if staleAfter <= 0 {
+		staleAfter = time.Second
+	}
+	if m.processPending && time.Since(m.processStarted) > staleAfter {
+		m.processStale = true
+	}
+}
+
 func (m *RAMMonitor) update() error {
 	memInfo, err := sysinfo.GetMemInfo()
 	if err != nil {
 		return err
 	}
-
-	procs, err := sysinfo.GetTopProcesses(m.numRows)
-	if err != nil {
-		return err
-	}
+	m.sampleProcesses()
+	procs := m.processes
 
 	dc := m.NewContext(Region{0, 0, m.Width(), m.Height()})
 	r := NewRenderer(dc, m.Colors(), m.fonts)
@@ -116,7 +176,7 @@ func (m *RAMMonitor) update() error {
 	var updates []Region
 
 	// Header
-	header := fmt.Sprintf("RAM Monitor - %s total", sysinfo.FormatBytes(memInfo.Total))
+	header := fmt.Sprintf("RAM Monitor - %s total  A%.1f GiB", sysinfo.FormatBytes(memInfo.Total), float64(memInfo.Available)/(1<<30))
 	if m.Changed("header", header) {
 		reg := Region{5, 8, m.Width() - 10, 24}
 		r.Clear(reg)
@@ -132,14 +192,19 @@ func (m *RAMMonitor) update() error {
 		updates = append(updates, reg)
 	}
 
-	// RAM bar
-	if m.ChangedFloat("ram_pct", memInfo.UsedPercent, 0.5) {
+	// RAM bar uses MemTotal-MemAvailable so reclaimable cache is treated as
+	// available, matching Linux's pressure semantics. Low available memory is
+	// intentionally more visible than ordinary utilization.
+	ramColor := memoryBarColor(availablePercent(memInfo), m.Colors())
+	ramBarKey := fmt.Sprintf("%.1f_%v", memInfo.UsedPercent, memInfo.Available)
+	if m.Changed("ram_pct", ramBarKey) {
 		reg := Region{55, 40, 250, 24}
-		r.DrawBar(reg, memInfo.UsedPercent, 0, 100, true)
+		r.DrawBarWithColor(reg, memInfo.UsedPercent, 0, 100, true, ramColor)
 		updates = append(updates, reg)
 	}
 
-	// RAM text
+	// RAM text includes available GiB so pressure can be understood without
+	// mentally converting the utilization bar.
 	ramText := fmt.Sprintf("%s / %s", sysinfo.FormatBytes(memInfo.Used), sysinfo.FormatBytes(memInfo.Total))
 	if m.Changed("ram_text", ramText) {
 		reg := Region{310, 40, 165, 20}
@@ -148,24 +213,18 @@ func (m *RAMMonitor) update() error {
 		updates = append(updates, reg)
 	}
 
-	// Zswp bar (left half) with label and usage overlaid
+	// Swap bar shows actual swap allocation. Zswap is compressed RAM pool
+	// occupancy and is reported separately rather than replacing SwapUsed.
 	halfW := (m.Width() - 15) / 2 // 5px margin each side + 5px gap
-	swapUsed := memInfo.ZswapUsed
-	if swapUsed == 0 {
-		swapUsed = memInfo.SwapUsed
-	}
 	var swapPct float64
 	if memInfo.SwapTotal > 0 {
-		swapPct = float64(swapUsed) / float64(memInfo.SwapTotal) * 100
+		swapPct = float64(memInfo.SwapUsed) / float64(memInfo.SwapTotal) * 100
 	}
-	var swapText string
-	if memInfo.ZswapUsed > 0 {
-		swapText = fmt.Sprintf("Zswp %s/%s", sysinfo.FormatBytes(memInfo.ZswapUsed), sysinfo.FormatBytes(memInfo.SwapTotal))
-	} else if memInfo.SwapTotal > 0 {
-		swapText = fmt.Sprintf("Zswp %s/%s", sysinfo.FormatBytes(memInfo.SwapUsed), sysinfo.FormatBytes(memInfo.SwapTotal))
-	} else {
-		swapText = "Zswp N/A"
+	swapText := "Swap N/A"
+	if memInfo.SwapTotal > 0 {
+		swapText = fmt.Sprintf("Swap %s/%s", sysinfo.FormatBytes(memInfo.SwapUsed), sysinfo.FormatBytes(memInfo.SwapTotal))
 	}
+	swapText += fmt.Sprintf(" Z %s", sysinfo.FormatBytes(memInfo.ZswapUsed))
 	swapKey := fmt.Sprintf("%.1f_%s", swapPct, swapText)
 	if m.Changed("swap_bar", swapKey) {
 		reg := Region{5, 75, halfW, 24}
@@ -203,11 +262,28 @@ func (m *RAMMonitor) update() error {
 		updates = append(updates, reg)
 	}
 
-	// Process header
-	if m.Changed("proc_header", true) {
+	// Process header and high-visibility pressure/telemetry status. PSI's
+	// one-minute window avoids alarming on a single transient reclaim burst.
+	pressureText := "PROCESS                    MEM        %     #"
+	pressureColor := m.Colors().Header
+	if memInfo.Pressure.Sustained() {
+		pressureText = "!! MEMORY PRESSURE !!  " + fmt.Sprintf("some %.1f%%", memInfo.Pressure.SomeAvg60)
+		pressureColor = m.Colors().BarMed
+		if memInfo.Pressure.Severe() {
+			pressureColor = m.Colors().BarHigh
+		}
+	}
+	if m.processStale {
+		pressureText = "PROCESS (STALE)       MEM        %     #"
+		if memInfo.Pressure.Sustained() {
+			pressureText = "!! PRESSURE !!  PROCESS STALE"
+		}
+		pressureColor = m.Colors().BarHigh
+	}
+	if m.Changed("proc_header", pressureText+fmt.Sprint(pressureColor)) {
 		reg := Region{5, 110, m.Width() - 10, 22}
 		r.Clear(reg)
-		r.DrawText(float64(reg.X), float64(reg.Y), "PROCESS                    MEM        %     #", m.fonts.Normal, m.Colors().Header)
+		r.DrawText(float64(reg.X), float64(reg.Y), pressureText, m.fonts.Normal, pressureColor)
 		updates = append(updates, reg)
 	}
 
@@ -219,7 +295,7 @@ func (m *RAMMonitor) update() error {
 		if i < len(procs) {
 			proc := procs[i]
 			key := fmt.Sprintf("proc_%d", i)
-			
+
 			// Create a comparable value
 			procVal := fmt.Sprintf("%s_%d_%.1f", proc.Name, proc.Count, proc.Percent)
 			if m.Changed(key, procVal) {
