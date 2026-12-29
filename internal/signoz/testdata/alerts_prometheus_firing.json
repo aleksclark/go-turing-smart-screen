@@ -1,0 +1,17 @@
+{
+  "status": "success",
+  "data": {
+    "rules": [
+      {
+        "alert": "DiskFull",
+        "state": "firing",
+        "labels": {"severity": "critical"}
+      },
+      {
+        "alert": "IdleRule",
+        "state": "inactive",
+        "labels": {"severity": "warning"}
+      }
+    ]
+  }
+}

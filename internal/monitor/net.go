@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"log/slog"
-	"sort"
+	"sync"
 	"time"
 
 	"github.com/aleksclark/go-turing-smart-screen/internal/config"
@@ -14,26 +14,33 @@ import (
 	"github.com/aleksclark/go-turing-smart-screen/internal/signoz"
 )
 
+const (
+	defaultSignozEvery = 30 * time.Second
+	defaultFetchBudget = signoz.DefaultFetchTimeout
+)
+
 // NetMonitor displays fleet health: condensed internet stats, MooseFS, node charts, and alerts.
 type NetMonitor struct {
 	*Base
-	prober  *netprobe.Prober
-	signoz  *signoz.Client
-	ctx     context.Context
-	cancel  context.CancelFunc
+	prober        *netprobe.Prober
+	signoz        *signoz.Client
+	ctx           context.Context
+	cancel        context.CancelFunc
+	clock         signoz.Clock
+	expectedHosts []string
+	signozEvery   time.Duration
+	fetchTimeout  time.Duration
 
 	// Layout Y positions
-	inetY   int // Internet section (2 lines)
-	mooseY  int // MooseFS section
-	chartsY int // Node charts section
-	alertsY int // Alerts section
+	inetY   int
+	mooseY  int
+	chartsY int
+	alertsY int
 
-	// Cached SigNoz data
 	mooseFS    *signoz.MooseFSStats
 	nodeStats  *signoz.NodeStats
-	alerts     []signoz.Alert
+	alerts     *signoz.AlertSnapshot
 	lastSigNoz time.Time
-	signozErr  string // last error message, empty if OK
 }
 
 // NewNetMonitor creates a new fleet health monitor.
@@ -54,20 +61,46 @@ func NewNetMonitor(screen lcd.Screen, brightness int, interval time.Duration, lo
 	ctx, cancel := context.WithCancel(context.Background())
 
 	cfg, _ := config.Load()
-	var signozClient *signoz.Client
+	hosts := append([]string(nil), signoz.DefaultExpectedHosts...)
+	url, key := "", ""
 	if cfg != nil {
-		signozClient = signoz.New(cfg.SignozURL, cfg.SignozAPIKey)
-	} else {
-		signozClient = signoz.New("", "")
+		url, key = cfg.SignozURL, cfg.SignozAPIKey
+		if cleaned := cleanFleetHosts(cfg.FleetHosts); len(cleaned) > 0 {
+			hosts = cleaned
+		}
 	}
 
 	return &NetMonitor{
-		Base:   base,
-		prober: netprobe.New(),
-		signoz: signozClient,
-		ctx:    ctx,
-		cancel: cancel,
+		Base:          base,
+		prober:        netprobe.New(),
+		signoz:        signoz.New(url, key, signoz.WithExpectedHosts(hosts)),
+		ctx:           ctx,
+		cancel:        cancel,
+		clock:         signoz.SystemClock{},
+		expectedHosts: hosts,
+		signozEvery:   defaultSignozEvery,
+		fetchTimeout:  defaultFetchBudget,
 	}
+}
+
+func cleanFleetHosts(hosts []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, h := range hosts {
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+func (m *NetMonitor) now() time.Time {
+	if m.clock != nil {
+		return m.clock.Now()
+	}
+	return time.Now()
 }
 
 // Name returns the monitor name.
@@ -125,64 +158,91 @@ func (m *NetMonitor) drawStatic() {
 	dc := m.NewContext(Region{0, 0, m.Width(), m.Height()})
 	r := NewRenderer(dc, m.Colors(), m.fonts)
 
-	// Section dividers
 	r.DrawLine(0, 35, float64(m.Width()))
 	r.DrawLine(0, float64(m.mooseY-2), float64(m.Width()))
 	r.DrawLine(0, float64(m.chartsY-2), float64(m.Width()))
 	r.DrawLine(0, float64(m.alertsY-2), float64(m.Width()))
 
-	// Chart vertical divider
 	r.DrawVerticalLine(float64(m.Width()/2), float64(m.chartsY-2), float64(m.alertsY-2))
 }
 
 func (m *NetMonitor) fetchSigNoz() {
-	// Only fetch every 30s to avoid hammering
-	if time.Since(m.lastSigNoz) < 30*time.Second {
+	if m.ctx.Err() != nil {
 		return
 	}
-	m.lastSigNoz = time.Now()
+	now := m.now()
+	if !m.lastSigNoz.IsZero() && now.Sub(m.lastSigNoz) < m.signozEvery {
+		return
+	}
+	m.lastSigNoz = now
 
-	var firstErr error
+	ctx, cancel := context.WithTimeout(m.ctx, m.fetchTimeout)
+	defer cancel()
 
-	moose, err := m.signoz.FetchMooseFS()
-	if err != nil {
-		m.Logger().Debug("moosefs fetch failed", "error", err)
-		if firstErr == nil {
-			firstErr = err
-		}
-	} else {
+	var (
+		moose    *signoz.MooseFSStats
+		mooseErr error
+		stats    *signoz.NodeStats
+		statsErr error
+		alerts   *signoz.AlertSnapshot
+		alertErr error
+	)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		moose, mooseErr = m.signoz.FetchMooseFS(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		stats, statsErr = m.signoz.FetchNodeStats(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		alerts, alertErr = m.signoz.FetchAlerts(ctx)
+	}()
+	wg.Wait()
+
+	if moose != nil {
 		m.mooseFS = moose
-	}
-
-	stats, err := m.signoz.FetchNodeStats()
-	if err != nil {
-		m.Logger().Debug("node stats fetch failed", "error", err)
-		if firstErr == nil {
-			firstErr = err
-		}
+		m.noteState("moosefs", moose.State, moose.Message, mooseErr)
 	} else {
+		m.noteState("moosefs", signoz.StateError, "", mooseErr)
+	}
+	if stats != nil {
 		m.nodeStats = stats
-	}
-
-	alerts, err := m.signoz.FetchAlerts()
-	if err != nil {
-		m.Logger().Debug("alerts fetch failed", "error", err)
-		if firstErr == nil {
-			firstErr = err
-		}
+		m.noteState("nodes", stats.State, stats.Message, statsErr)
 	} else {
+		m.noteState("nodes", signoz.StateError, "", statsErr)
+	}
+	if alerts != nil {
 		m.alerts = alerts
-	}
-
-	if firstErr != nil {
-		errMsg := firstErr.Error()
-		if len(errMsg) > 50 {
-			errMsg = errMsg[:50]
-		}
-		m.signozErr = errMsg
+		m.noteState("alerts", alerts.State, alerts.Message, alertErr)
 	} else {
-		m.signozErr = ""
+		m.noteState("alerts", signoz.StateError, "", alertErr)
 	}
+}
+
+func (m *NetMonitor) noteState(component string, state signoz.DataState, detail string, err error) {
+	if err != nil && detail == "" {
+		detail = boundLog(err.Error(), 120)
+	}
+	if state == "" {
+		state = signoz.StateMissing
+	}
+	sig := string(state) + "|" + detail
+	if !m.Changed("log_"+component, sig) {
+		return
+	}
+	attrs := []any{"component", component, "state", string(state), "monitor", m.Name()}
+	if detail != "" {
+		attrs = append(attrs, "detail", boundLog(detail, 120))
+	}
+	if state == signoz.StateError {
+		m.Logger().Warn("fleet telemetry state", attrs...)
+		return
+	}
+	m.Logger().Info("fleet telemetry state", attrs...)
 }
 
 func (m *NetMonitor) update() error {
@@ -190,21 +250,20 @@ func (m *NetMonitor) update() error {
 	r := NewRenderer(dc, m.Colors(), m.fonts)
 
 	var updates []Region
+	now := m.now()
 
-	// Header + Connectivity orb
 	worstLevel, worstIssue := m.assessConnectivity(m.prober.PingResults(), m.prober.DNSResults())
-	headerKey := fmt.Sprintf("%d_%s_%s", worstLevel, worstIssue, m.signozErr)
+	badge := fleetHeaderBadge(m.mooseFS, m.nodeStats, m.alerts, now)
+	headerKey := fmt.Sprintf("%d_%s_%s", worstLevel, worstIssue, badge.Key)
 	if m.Changed("header", headerKey) {
 		reg := Region{0, 0, m.Width(), 35}
 		r.Clear(reg)
 		r.DrawText(5, 8, "Fleet Health", m.fonts.Large, m.Colors().Header)
 
-		// SigNoz error indicator
-		if m.signozErr != "" {
-			r.DrawText(float64(m.Width()/2-20), 10, "SigNoz ✗", m.fonts.Small, m.Colors().BarHigh)
+		if badge.Text != "" {
+			r.DrawText(float64(m.Width()/2-30), 10, badge.Text, m.fonts.Small, m.badgeColor(badge.Kind))
 		}
 
-		// Connectivity orb + "Conn" on far right of title bar
 		orbRadius := 7.0
 		orbX := float64(m.Width()) - 55
 		orbY := 18.0
@@ -224,19 +283,11 @@ func (m *NetMonitor) update() error {
 		updates = append(updates, reg)
 	}
 
-	// -- Internet section (2 lines) --
 	updates = append(updates, m.updateInternet(r)...)
-
-	// -- MooseFS section --
 	updates = append(updates, m.updateMooseFS(r)...)
-
-	// -- Node charts --
 	updates = append(updates, m.updateNodeCharts(r)...)
-
-	// -- Alerts --
 	updates = append(updates, m.updateAlerts(r)...)
 
-	// Send updates
 	for _, reg := range updates {
 		if err := m.DrawRegion(reg); err != nil {
 			return err
@@ -250,6 +301,19 @@ func (m *NetMonitor) update() error {
 	return nil
 }
 
+func (m *NetMonitor) badgeColor(kind badgeKind) color.Color {
+	switch kind {
+	case badgeError:
+		return m.Colors().BarHigh
+	case badgePartial, badgeStale:
+		return m.Colors().BarMed
+	case badgeMissing:
+		return m.Colors().TextDim
+	default:
+		return m.Colors().Header
+	}
+}
+
 func (m *NetMonitor) updateInternet(r *Renderer) []Region {
 	var updates []Region
 
@@ -257,7 +321,6 @@ func (m *NetMonitor) updateInternet(r *Renderer) []Region {
 	pingResults := m.prober.PingResults()
 	dnsResults := m.prober.DNSResults()
 
-	// Single line: rates on left, issue detail on right if any
 	_, worstIssue := m.assessConnectivity(pingResults, dnsResults)
 	worstLevel, _ := m.assessConnectivity(pingResults, dnsResults)
 	rateKey := fmt.Sprintf("%.0f_%.0f_%d_%s_%s", iface.RateIn, iface.RateOut, worstLevel, worstIssue, iface.Name)
@@ -265,7 +328,6 @@ func (m *NetMonitor) updateInternet(r *Renderer) []Region {
 		reg := Region{5, m.inetY, m.Width() - 10, 34}
 		r.Clear(reg)
 
-		// Line 1: ↓ rate  ↑ rate  [iface]
 		inRate := fmt.Sprintf("↓ %s", netprobe.FormatRate(iface.RateIn))
 		outRate := fmt.Sprintf("↑ %s", netprobe.FormatRate(iface.RateOut))
 
@@ -285,7 +347,6 @@ func (m *NetMonitor) updateInternet(r *Renderer) []Region {
 			r.DrawTextRight(5, float64(m.inetY), float64(m.Width()-10), iface.Name, m.fonts.Small, m.Colors().TextDim)
 		}
 
-		// Line 2: issue detail if connectivity is degraded
 		if worstIssue != "" {
 			issueColor := m.Colors().BarMed
 			if worstLevel == 2 {
@@ -339,47 +400,40 @@ func (m *NetMonitor) assessConnectivity(pings []netprobe.PingResult, dns []netpr
 func (m *NetMonitor) updateMooseFS(r *Renderer) []Region {
 	var updates []Region
 
-	if m.mooseFS == nil {
-		errText := "awaiting data..."
-		if m.signozErr != "" {
-			errText = m.signozErr
-		}
-		if m.Changed("moose", "none_"+errText) {
-			reg := Region{5, m.mooseY, m.Width() - 10, 36}
-			r.Clear(reg)
-			r.DrawText(5, float64(m.mooseY), "MooseFS", m.fonts.Normal, m.Colors().Header)
-			errColor := m.Colors().TextDim
-			if m.signozErr != "" {
-				errColor = m.Colors().BarHigh
-			}
-			r.DrawText(5, float64(m.mooseY+16), errText, m.fonts.Small, errColor)
-			updates = append(updates, reg)
-		}
+	label, detail, showBar := mooseStatusText(m.mooseFS, "")
+	mooseKey := label + "|" + detail
+	if m.mooseFS != nil {
+		mooseKey += fmt.Sprintf("|%s|%.1f", m.mooseFS.State, m.mooseFS.UsedPct)
+	}
+	if !m.Changed("moose", mooseKey) {
 		return updates
 	}
 
-	mooseKey := fmt.Sprintf("%.0f_%.0f_%.1f", m.mooseFS.TotalSpace, m.mooseFS.AvailSpace, m.mooseFS.UsedPct)
-	if m.Changed("moose", mooseKey) {
-		reg := Region{5, m.mooseY, m.Width() - 10, 36}
-		r.Clear(reg)
+	reg := Region{5, m.mooseY, m.Width() - 10, 36}
+	r.Clear(reg)
+	r.DrawText(5, float64(m.mooseY), label, m.fonts.Normal, m.Colors().Header)
 
-		// Label
-		label := fmt.Sprintf("MooseFS  %s / %s",
-			signoz.FormatBytes(m.mooseFS.TotalSpace-m.mooseFS.AvailSpace),
-			signoz.FormatBytes(m.mooseFS.TotalSpace))
-		r.DrawText(5, float64(m.mooseY), label, m.fonts.Normal, m.Colors().Header)
-
-		// Percentage on right
-		pctText := fmt.Sprintf("%.1f%%", m.mooseFS.UsedPct)
-		r.DrawTextRight(5, float64(m.mooseY), float64(m.Width()-10), pctText, m.fonts.Normal, m.Colors().Text)
-
-		// Bar
+	if showBar && m.mooseFS != nil {
+		pctColor := m.Colors().Text
+		if m.mooseFS.State == signoz.StateStale {
+			pctColor = m.Colors().BarMed
+		}
+		r.DrawTextRight(5, float64(m.mooseY), float64(m.Width()-10), detail, m.fonts.Normal, pctColor)
 		barReg := Region{5, m.mooseY + 18, m.Width() - 10, 14}
-		r.DrawBar(barReg, m.mooseFS.UsedPct, 0, 100, true)
-
-		updates = append(updates, reg)
+		if m.mooseFS.State == signoz.StateStale {
+			r.DrawBarWithColor(barReg, m.mooseFS.UsedPct, 0, 100, true, m.Colors().BarMed)
+		} else {
+			r.DrawBar(barReg, m.mooseFS.UsedPct, 0, 100, true)
+		}
+	} else {
+		errColor := m.Colors().TextDim
+		if m.mooseFS != nil && m.mooseFS.State == signoz.StateError {
+			errColor = m.Colors().BarHigh
+		}
+		r.DrawText(5, float64(m.mooseY+16), detail, m.fonts.Small, errColor)
 	}
 
+	updates = append(updates, reg)
 	return updates
 }
 
@@ -387,26 +441,17 @@ func (m *NetMonitor) updateNodeCharts(r *Renderer) []Region {
 	var updates []Region
 
 	if m.nodeStats == nil {
-		errText := "awaiting data..."
-		if m.signozErr != "" {
-			errText = m.signozErr
-		}
-		if m.Changed("charts", "none_"+errText) {
+		if m.Changed("charts", "none") {
 			reg := Region{5, m.chartsY, m.Width() - 10, m.alertsY - m.chartsY - 4}
 			r.Clear(reg)
 			r.DrawText(5, float64(m.chartsY), "Memory %", m.fonts.Small, m.Colors().Header)
 			r.DrawText(float64(m.Width()/2+5), float64(m.chartsY), "CPU Load", m.fonts.Small, m.Colors().Header)
-			errColor := m.Colors().TextDim
-			if m.signozErr != "" {
-				errColor = m.Colors().BarHigh
-			}
-			r.DrawText(5, float64(m.chartsY+16), errText, m.fonts.Small, errColor)
+			r.DrawText(5, float64(m.chartsY+16), "awaiting data...", m.fonts.Small, m.Colors().TextDim)
 			updates = append(updates, reg)
 		}
 		return updates
 	}
 
-	// Build chart key for change detection
 	chartKey := m.formatNodeKey()
 	if !m.Changed("charts", chartKey) {
 		return updates
@@ -414,91 +459,110 @@ func (m *NetMonitor) updateNodeCharts(r *Renderer) []Region {
 
 	halfW := m.Width() / 2
 	chartH := m.alertsY - m.chartsY - 4
-
-	// Left chart: Memory % by node
-	leftReg := Region{0, m.chartsY, halfW - 2, chartH}
-	r.Clear(leftReg)
-	r.DrawText(5, float64(m.chartsY), "Memory %", m.fonts.Small, m.Colors().Header)
-
-	hosts := m.sortedHosts(m.nodeStats.MemoryPct)
 	barY := m.chartsY + 16
 	barH := 12
 	spacing := 2
 	maxBars := (chartH - 18) / (barH + spacing)
-	if len(hosts) > maxBars {
-		hosts = hosts[:maxBars]
-	}
 
-	for i, host := range hosts {
-		y := barY + i*(barH+spacing)
-		pct := m.nodeStats.MemoryPct[host]
+	leftReg := Region{0, m.chartsY, halfW - 2, chartH}
+	r.Clear(leftReg)
+	memTitle := chartTitle("Memory %", m.nodeStats.MemoryOK, m.nodeStats.Expected, m.nodeStats.State)
+	r.DrawText(5, float64(m.chartsY), memTitle, m.fonts.Small, m.chartHeaderColor(m.nodeStats.MemoryOK, m.nodeStats.Expected, m.nodeStats.State))
 
-		// Short hostname
-		shortHost := host
-		if len(shortHost) > 8 {
-			shortHost = shortHost[:8]
-		}
-		r.DrawText(5, float64(y), shortHost, m.fonts.Small, m.Colors().TextDim)
-
-		// Bar
-		bReg := Region{70, y, halfW - 110, barH}
-		r.DrawBar(bReg, pct, 0, 100, false)
-
-		// Percentage
-		r.DrawTextRight(float64(halfW-40), float64(y), 35, fmt.Sprintf("%.0f%%", pct), m.fonts.Small, m.Colors().Text)
-	}
+	memRows := buildHostRows(m.expectedHosts, m.nodeStats.MemoryPct, "mem", maxBars)
+	m.drawHostRows(r, memRows, 5, 70, halfW-110, halfW-40, 35, barY, barH, spacing, false)
 	updates = append(updates, leftReg)
 
-	// Right chart: CPU Load by node
 	rightReg := Region{halfW + 2, m.chartsY, halfW - 4, chartH}
 	r.Clear(rightReg)
-	r.DrawText(float64(halfW+5), float64(m.chartsY), "CPU Load", m.fonts.Small, m.Colors().Header)
+	cpuTitle := chartTitle("CPU Load", m.nodeStats.CPUOK, m.nodeStats.Expected, m.nodeStats.State)
+	r.DrawText(float64(halfW+5), float64(m.chartsY), cpuTitle, m.fonts.Small, m.chartHeaderColor(m.nodeStats.CPUOK, m.nodeStats.Expected, m.nodeStats.State))
 
-	cpuHosts := m.sortedHosts(m.nodeStats.CPULoad)
-	if len(cpuHosts) > maxBars {
-		cpuHosts = cpuHosts[:maxBars]
-	}
-
-	// Find max load for scaling
-	maxLoad := 1.0
-	for _, v := range m.nodeStats.CPULoad {
-		if v > maxLoad {
-			maxLoad = v
-		}
-	}
-	// Round up to nearest sensible scale
-	if maxLoad < 4 {
-		maxLoad = 4
-	} else if maxLoad < 8 {
-		maxLoad = 8
-	} else if maxLoad < 16 {
-		maxLoad = 16
-	} else if maxLoad < 32 {
-		maxLoad = 32
-	} else {
-		maxLoad = 64
-	}
-
-	for i, host := range cpuHosts {
+	cpuRows := buildHostRows(m.expectedHosts, m.nodeStats.CPULoad, "cpu", maxBars)
+	maxLoad := cpuScale(cpuRows)
+	m.drawHostRows(r, cpuRows, halfW+5, halfW+70, halfW-112, m.Width()-40, 35, barY, barH, spacing, true)
+	for i, row := range cpuRows {
 		y := barY + i*(barH+spacing)
-		load := m.nodeStats.CPULoad[host]
-
-		shortHost := host
-		if len(shortHost) > 8 {
-			shortHost = shortHost[:8]
+		if !row.HasBar {
+			continue
 		}
-		r.DrawText(float64(halfW+5), float64(y), shortHost, m.fonts.Small, m.Colors().TextDim)
-
-		// Bar scaled to max
 		bReg := Region{halfW + 70, y, halfW - 112, barH}
-		r.DrawBar(bReg, load, 0, maxLoad, false)
-
-		// Value
-		r.DrawTextRight(float64(m.Width()-40), float64(y), 35, fmt.Sprintf("%.1f", load), m.fonts.Small, m.Colors().Text)
+		fill := m.Colors().BarLow
+		if row.Stale {
+			fill = m.Colors().BarMed
+		} else if row.Value > maxLoad*0.8 {
+			fill = m.Colors().BarHigh
+		} else if row.Value > maxLoad*0.5 {
+			fill = m.Colors().BarMed
+		}
+		r.DrawBarWithColor(bReg, row.Value, 0, maxLoad, false, fill)
 	}
 	updates = append(updates, rightReg)
 
 	return updates
+}
+
+func (m *NetMonitor) chartHeaderColor(fresh, expected int, state signoz.DataState) color.Color {
+	if state == signoz.StateError {
+		return m.Colors().BarHigh
+	}
+	if expected > 0 && fresh < expected {
+		return m.Colors().BarMed
+	}
+	if state == signoz.StateStale {
+		return m.Colors().BarMed
+	}
+	return m.Colors().Header
+}
+
+func (m *NetMonitor) drawHostRows(r *Renderer, rows []hostRow, labelX, barX, barW, valueX, valueW, barY, barH, spacing int, skipBars bool) {
+	for i, row := range rows {
+		y := barY + i*(barH+spacing)
+		labelColor := m.Colors().TextDim
+		if row.Missing {
+			labelColor = m.Colors().TextDim
+		}
+		r.DrawText(float64(labelX), float64(y), row.Label, m.fonts.Small, labelColor)
+
+		if row.HasBar && !skipBars {
+			bReg := Region{barX, y, barW, barH}
+			if row.Stale {
+				r.DrawBarWithColor(bReg, row.Value, 0, 100, false, m.Colors().BarMed)
+			} else {
+				r.DrawBar(bReg, row.Value, 0, 100, false)
+			}
+		}
+
+		textColor := m.Colors().Text
+		switch {
+		case row.Missing:
+			textColor = m.Colors().TextDim
+		case row.Stale:
+			textColor = m.Colors().BarMed
+		}
+		r.DrawTextRight(float64(valueX), float64(y), float64(valueW), row.Text, m.fonts.Small, textColor)
+	}
+}
+
+func cpuScale(rows []hostRow) float64 {
+	maxLoad := 1.0
+	for _, row := range rows {
+		if row.HasBar && row.Value > maxLoad {
+			maxLoad = row.Value
+		}
+	}
+	switch {
+	case maxLoad < 4:
+		return 4
+	case maxLoad < 8:
+		return 8
+	case maxLoad < 16:
+		return 16
+	case maxLoad < 32:
+		return 32
+	default:
+		return 64
+	}
 }
 
 func (m *NetMonitor) updateAlerts(r *Renderer) []Region {
@@ -512,85 +576,87 @@ func (m *NetMonitor) updateAlerts(r *Renderer) []Region {
 	reg := Region{0, m.alertsY, m.Width(), m.Height() - m.alertsY}
 	r.Clear(reg)
 
-	// Header
 	r.DrawText(5, float64(m.alertsY), "Alerts", m.fonts.Normal, m.Colors().Header)
 
-	if len(m.alerts) == 0 {
-		r.DrawText(5, float64(m.alertsY+16), "No firing alerts", m.fonts.Small, m.Colors().BarLow)
-		updates = append(updates, reg)
-		return updates
+	view := presentAlerts(m.alerts)
+	if view.CountText != "" {
+		countColor := m.Colors().BarHigh
+		if view.Kind == badgeStale {
+			countColor = m.Colors().BarMed
+		}
+		r.DrawTextRight(5, float64(m.alertsY), float64(m.Width()-10), view.CountText, m.fonts.Small, countColor)
 	}
 
-	// Active alerts count
-	countText := fmt.Sprintf("(%d firing)", len(m.alerts))
-	r.DrawTextRight(5, float64(m.alertsY), float64(m.Width()-10), countText, m.fonts.Small, m.Colors().BarHigh)
-
-	rowH := 16
-	maxAlerts := (m.Height() - m.alertsY - 18) / rowH
-	showing := m.alerts
-	if len(showing) > maxAlerts {
-		showing = showing[:maxAlerts]
+	if view.Body != "" {
+		bodyColor := m.Colors().BarLow
+		switch view.Kind {
+		case badgeError:
+			bodyColor = m.Colors().BarHigh
+		case badgeStale:
+			bodyColor = m.Colors().BarMed
+		case badgeMissing:
+			bodyColor = m.Colors().TextDim
+		case badgeNone:
+			if view.Healthy {
+				bodyColor = m.Colors().BarLow
+			}
+		}
+		r.DrawText(5, float64(m.alertsY+16), view.Body, m.fonts.Small, bodyColor)
 	}
 
-	for i, alert := range showing {
-		y := m.alertsY + 18 + i*rowH
-
-		// Severity color
-		var sevColor color.Color
-		switch alert.Severity {
-		case "critical":
-			sevColor = color.RGBA{255, 0, 0, 255}
-		case "warning":
-			sevColor = color.RGBA{255, 255, 0, 255}
-		default:
-			sevColor = color.RGBA{255, 150, 0, 255}
+	if view.ShowAlerts && m.alerts != nil {
+		rowH := 16
+		maxAlerts := (m.Height() - m.alertsY - 18) / rowH
+		showing := m.alerts.Alerts
+		if len(showing) > maxAlerts {
+			showing = showing[:maxAlerts]
 		}
-
-		// Small orb
-		r.DrawCircle(12, float64(y)+7, 4, sevColor)
-
-		// Alert name
-		name := alert.Name
-		if len(name) > 45 {
-			name = name[:45]
+		for i, alert := range showing {
+			y := m.alertsY + 18 + i*rowH
+			var sevColor color.Color
+			switch alert.Severity {
+			case "critical":
+				sevColor = color.RGBA{255, 0, 0, 255}
+			case "warning":
+				sevColor = color.RGBA{255, 255, 0, 255}
+			default:
+				sevColor = color.RGBA{255, 150, 0, 255}
+			}
+			if view.Kind == badgeStale {
+				sevColor = m.Colors().BarMed
+			}
+			r.DrawCircle(12, float64(y)+7, 4, sevColor)
+			name := alert.Name
+			if len(name) > 45 {
+				name = name[:45]
+			}
+			r.DrawText(22, float64(y), name, m.fonts.Small, m.Colors().Text)
 		}
-		r.DrawText(22, float64(y), name, m.fonts.Small, m.Colors().Text)
 	}
 
 	updates = append(updates, reg)
 	return updates
 }
 
-func (m *NetMonitor) sortedHosts(data map[string]float64) []string {
-	hosts := make([]string, 0, len(data))
-	for h := range data {
-		hosts = append(hosts, h)
-	}
-	sort.Strings(hosts)
-	return hosts
-}
-
 func (m *NetMonitor) formatNodeKey() string {
 	if m.nodeStats == nil {
 		return "nil"
 	}
-	key := "mem:"
-	for h, v := range m.nodeStats.MemoryPct {
-		key += fmt.Sprintf("%s=%.0f;", h, v)
-	}
-	key += "cpu:"
-	for h, v := range m.nodeStats.CPULoad {
-		key += fmt.Sprintf("%s=%.1f;", h, v)
+	key := string(m.nodeStats.State) + fmt.Sprintf("|%d/%d|", m.nodeStats.MemoryOK, m.nodeStats.CPUOK)
+	for _, h := range m.expectedHosts {
+		mv := m.nodeStats.MemoryPct[h]
+		cv := m.nodeStats.CPULoad[h]
+		key += fmt.Sprintf("%s=%s%.0f/%s%.1f;", h, mv.State, mv.Value, cv.State, cv.Value)
 	}
 	return key
 }
 
 func (m *NetMonitor) formatAlertKey() string {
-	if len(m.alerts) == 0 {
-		return "none"
+	if m.alerts == nil {
+		return "nil"
 	}
-	key := ""
-	for _, a := range m.alerts {
+	key := string(m.alerts.State) + "|" + m.alerts.Message + "|"
+	for _, a := range m.alerts.Alerts {
 		key += a.Name + ":" + a.State + ";"
 	}
 	return key

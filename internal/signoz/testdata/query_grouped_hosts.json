@@ -1,0 +1,31 @@
+{
+  "status": "success",
+  "data": {
+    "result": [
+      {
+        "queryName": "A",
+        "series": [
+          {
+            "labels": {
+              "os.type": "linux",
+              "host.name": "node-5",
+              "zzz": "decoy"
+            },
+            "values": [
+              {"timestamp": 1700000000000, "value": "1.25"}
+            ]
+          },
+          {
+            "labels": {
+              "os.type": "linux",
+              "zzz": "no-host-label"
+            },
+            "values": [
+              {"timestamp": 1700000000000, "value": "9.99"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
